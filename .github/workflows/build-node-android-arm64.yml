@@ -1,3 +1,4 @@
+
 name: Build Node.js 22 for Android ARM64
 
 on:
@@ -48,6 +49,41 @@ jobs:
           test -d "$ANDROID_NDK_HOME"
           test -f "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
           echo "NDK installation verified"
+
+      - name: Fix Android host and target compiler configuration
+        working-directory: node-src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("android_configure.py")
+          source = path.read_text()
+
+          if "CC_target" in source and "CC_host" in source:
+              print("Host/target compiler fix is already present")
+              raise SystemExit(0)
+
+          old = """os.environ['CC'] = toolchain_path + "/bin/" + TOOLCHAIN_PREFIX + android_sdk_version + "-" +  "clang"
+          os.environ['CXX'] = toolchain_path + "/bin/" + TOOLCHAIN_PREFIX + android_sdk_version + "-" + "clang++"
+          """
+
+          new = """target_cc = toolchain_path + "/bin/" + TOOLCHAIN_PREFIX + android_sdk_version + "-clang"
+          target_cxx = toolchain_path + "/bin/" + TOOLCHAIN_PREFIX + android_sdk_version + "-clang++"
+
+          # Keep Android target compilers separate from native host-tool compilers.
+          os.environ['CC_target'] = os.environ.get('CC_target') or os.environ.get('CC') or target_cc
+          os.environ['CXX_target'] = os.environ.get('CXX_target') or os.environ.get('CXX') or target_cxx
+          os.environ['CC'] = os.environ['CC_target']
+          os.environ['CXX'] = os.environ['CXX_target']
+          os.environ['CC_host'] = os.environ.get('CC_host') or 'gcc'
+          os.environ['CXX_host'] = os.environ.get('CXX_host') or 'g++'
+          """
+
+          if old not in source:
+              raise SystemExit("Could not find expected compiler lines; refusing unsafe patch.")
+
+          path.write_text(source.replace(old, new, 1))
+          print("Applied host/target compiler separation patch")
 
       - name: Configure Node.js for Android ARM64
         working-directory: node-src
