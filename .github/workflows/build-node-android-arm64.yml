@@ -1,3 +1,4 @@
+
 name: Build Node.js 22 for Android ARM64
 
 on:
@@ -42,8 +43,8 @@ jobs:
 
       - name: Install Android NDK
         run: |
-          sdkmanager --install "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          sdkmanager --install "ndk;29.0.14206865"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       - name: Verify Android NDK
         run: |
@@ -58,27 +59,65 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          def replace_once(path, old, new):
+          def replace_text(data, old, new, path, expected=1, occurrence=1):
+              positions = []
+              start = 0
+
+              while True:
+                  index = data.find(old, start)
+                  if index == -1:
+                      break
+                  positions.append(index)
+                  start = index + len(old)
+
+              if len(positions) != expected:
+                  raise SystemExit(
+                      f"{path}: expected {expected} matches, found {len(positions)}"
+                  )
+
+              if occurrence < 1 or occurrence > len(positions):
+                  raise SystemExit(f"{path}: invalid replacement occurrence")
+
+              index = positions[occurrence - 1]
+              return data[:index] + new + data[index + len(old):]
+
+          def replace_file(path, old, new, expected=1, occurrence=1):
               p = Path(path)
               data = p.read_text()
-              count = data.count(old)
-              if count != 1:
-                  raise SystemExit(
-                      f"Patch failed for {path}: expected 1 match, found {count}"
-                  )
-              p.write_text(data.replace(old, new, 1))
+              data = replace_text(
+                  data, old, new, path,
+                  expected=expected,
+                  occurrence=occurrence
+              )
+              p.write_text(data)
               print(f"Patched: {path}")
 
-          # 1. Separate native host compilers from Android target compilers.
-          p = Path("android_configure.py")
-          source = p.read_text()
+          # 1. Android host and target compiler separation.
+          path = "android_configure.py"
+          source = Path(path).read_text()
 
-          if "import shutil" not in source:
-              source = source.replace(
-                  "import os\n",
-                  "import os\nimport shutil\nimport subprocess\n",
-                  1
-              )
+          source = replace_text(
+              source,
+              "import os\n",
+              "import os\nimport shutil\nimport subprocess\n",
+              path
+          )
+
+          source = replace_text(
+              source,
+              '''if len(sys.argv) != 4:
+              print("Usage: ./android-configure [patch] <path to the Android NDK> <Android SDK version> <target architecture>")''',
+              '''if len(sys.argv) < 4:
+              print("Usage: ./android-configure [patch] <path to the Android NDK> <Android SDK version> <target architecture> [configure options...]")''',
+              path
+          )
+
+          source = replace_text(
+              source,
+              "arch = sys.argv[3]\n",
+              "arch = sys.argv[3]\nconfigure_options = sys.argv[4:]\n",
+              path
+          )
 
           old_compilers = '''os.environ['PATH'] += os.pathsep + toolchain_path + "/bin"
           os.environ['CC'] = toolchain_path + "/bin/" + TOOLCHAIN_PREFIX + android_sdk_version + "-" +  "clang"
@@ -121,37 +160,36 @@ jobs:
           )
           '''
 
-          if old_compilers not in source:
-              raise SystemExit("Could not locate original compiler configuration")
+          source = replace_text(
+              source, old_compilers, new_compilers, path
+          )
 
-          source = source.replace(old_compilers, new_compilers, 1)
-
-          # Use subprocess instead of shell command concatenation.
           old_configure = '''if os.path.exists("./configure"):
               os.system("./configure --dest-cpu=" + DEST_CPU + " --dest-os=android --openssl-no-asm --cross-compiling")
           '''
 
           new_configure = '''if os.path.exists("./configure"):
-              subprocess.run([
+              command = [
                   "./configure",
                   "--dest-cpu=" + DEST_CPU,
                   "--dest-os=android",
                   "--openssl-no-asm",
                   "--cross-compiling",
-              ], check=True)
+              ] + configure_options
+              subprocess.run(command, check=True)
           '''
 
-          if old_configure not in source:
-              raise SystemExit("Could not locate original configure command")
+          source = replace_text(
+              source, old_configure, new_configure, path
+          )
 
-          p.write_text(source.replace(old_configure, new_configure, 1))
-          print("Patched: android_configure.py")
+          Path(path).write_text(source)
+          print("Android compiler configuration patched.")
 
-          # 2. Compile Android NDK CPU feature implementation into zlib.
+          # 2. Android NDK CPU features for zlib.
           zlib_path = Path("deps/zlib/zlib.gyp")
           zlib = zlib_path.read_text()
 
-          needle = "            # Incorporate optimizations where possible.\n"
           addition = '''            ['OS=="android"', {
               'sources': [
                 '<(ZLIB_ROOT)/android-cpu-features.c',
@@ -159,50 +197,64 @@ jobs:
             }],
           '''
 
-          if "android-cpu-features.c" not in zlib:
-              if zlib.count(needle) != 1:
-                  raise SystemExit("Could not locate zlib insertion point")
-              zlib_path.write_text(zlib.replace(needle, addition + needle, 1))
+          zlib = replace_text(
+              zlib,
+              "            # Incorporate optimizations where possible.\n",
+              addition + "            # Incorporate optimizations where possible.\n",
+              "deps/zlib/zlib.gyp"
+          )
+
+          zlib_path.write_text(zlib)
 
           Path("deps/zlib/android-cpu-features.c").write_text(
-              "// Android NDK CPU feature implementation wrapper.\\n"
-              "#include <cpu-features.c>\\n"
+              "// Build Android NDK CPU feature implementation.\n"
+              "#include <cpu-features.c>\n"
           )
-          print("Patched: Android zlib CPU features")
 
-          # 3. Keep V8 Android trap-handler activation disabled.
-          header = Path("deps/v8/src/trap-handler/trap-handler.h")
-          old_header = r"""#elif V8_TARGET_ARCH_ARM64 && V8_HOST_ARCH_X64 && \
-              (V8_OS_LINUX || V8_OS_DARWIN || V8_OS_WIN) && \
-              (!defined(_MSC_VER) || defined(__clang__))"""
+          print("Android zlib CPU features patched.")
 
-          new_header = r"""#elif V8_TARGET_ARCH_ARM64 && V8_HOST_ARCH_X64 && \
-              (V8_OS_LINUX || V8_OS_DARWIN || V8_OS_WIN) && !V8_OS_ANDROID && \
-              (!defined(_MSC_VER) || defined(__clang__))"""
+          # 3. Keep Android V8 trap handler disabled.
+          replace_file(
+              "deps/v8/src/trap-handler/trap-handler.h",
+              "    (V8_OS_LINUX || V8_OS_DARWIN || V8_OS_WIN) && \\\n",
+              "    (V8_OS_LINUX || V8_OS_DARWIN || V8_OS_WIN) && !V8_OS_ANDROID && \\\n"
+          )
 
-          replace_once(header, old_header, new_header)
+          # 4. V8 POSIX trap-handler source selection.
+          v8_path = "tools/v8_gypfiles/v8.gyp"
+          v8 = Path(v8_path).read_text()
 
-          # 4. Select the POSIX trap-handler and simulator source files.
-          v8_gyp = "tools/v8_gypfiles/v8.gyp"
-
-          replace_once(
-              v8_gyp,
+          # The required conditions occur twice.
+          # Update the second occurrence, matching the upstream Android fix.
+          v8 = replace_text(
+              v8,
               'OS in "linux mac ios freebsd openharmony"',
-              'OS in "linux mac ios freebsd openharmony android"'
+              'OS in "linux mac ios freebsd openharmony android"',
+              v8_path,
+              expected=2,
+              occurrence=2
           )
 
-          replace_once(
-              v8_gyp,
+          v8 = replace_text(
+              v8,
               'OS in "linux mac ios openharmony"',
-              'OS in "linux mac ios openharmony android"'
+              'OS in "linux mac ios openharmony android"',
+              v8_path,
+              expected=1
           )
 
-          replace_once(
-              v8_gyp,
+          v8 = replace_text(
+              v8,
               'OS in "linux mac win openharmony"',
-              'OS in "linux mac win openharmony android"'
+              'OS in "linux mac win openharmony android"',
+              v8_path,
+              expected=2,
+              occurrence=2
           )
 
+          Path(v8_path).write_text(v8)
+
+          print("V8 Android source selection patched.")
           print("All Android cross-build patches applied.")
           PY
 
@@ -222,6 +274,7 @@ jobs:
           grep -q "CC_host" android_configure.py
           grep -q "android-cpu-features.c" deps/zlib/zlib.gyp
           grep -q "handler-inside-posix.cc" tools/v8_gypfiles/v8.gyp
+          grep -q "!V8_OS_ANDROID" deps/v8/src/trap-handler/trap-handler.h
           echo "Android ARM64 configuration verified"
 
       - name: Compile Node.js
