@@ -26,15 +26,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            python3 \
-            make \
-            g++ \
-            gcc \
-            pkg-config \
-            patch \
-            zip \
-            file \
-            binutils
+            python3 make g++ gcc pkg-config \
+            patch zip file binutils
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -76,21 +69,10 @@ jobs:
                   )
 
               if occurrence < 1 or occurrence > len(positions):
-                  raise SystemExit(f"{path}: invalid replacement occurrence")
+                  raise SystemExit(f"{path}: invalid occurrence")
 
               index = positions[occurrence - 1]
               return data[:index] + new + data[index + len(old):]
-
-          def replace_file(path, old, new, expected=1, occurrence=1):
-              p = Path(path)
-              data = p.read_text()
-              data = replace_text(
-                  data, old, new, path,
-                  expected=expected,
-                  occurrence=occurrence
-              )
-              p.write_text(data)
-              print(f"Patched: {path}")
 
           # 1. Android host and target compiler separation.
           path = "android_configure.py"
@@ -183,6 +165,14 @@ jobs:
               source, old_configure, new_configure, path
           )
 
+          # Disable V8 WebAssembly for this Android build.
+          source = replace_text(
+              source,
+              'GYP_DEFINES += " android_ndk_path=" + android_ndk_path\n',
+              'GYP_DEFINES += " android_ndk_path=" + android_ndk_path\nGYP_DEFINES += " v8_enable_webassembly=0"\n',
+              path
+          )
+
           Path(path).write_text(source)
           print("Android compiler configuration patched.")
 
@@ -207,54 +197,38 @@ jobs:
           zlib_path.write_text(zlib)
 
           Path("deps/zlib/android-cpu-features.c").write_text(
-              "// Build Android NDK CPU feature implementation.\n"
+              "// Android NDK CPU feature implementation.\n"
               "#include <cpu-features.c>\n"
           )
 
           print("Android zlib CPU features patched.")
 
-          # 3. Keep Android V8 trap handler disabled.
-          replace_file(
-              "deps/v8/src/trap-handler/trap-handler.h",
-              "    (V8_OS_LINUX || V8_OS_DARWIN || V8_OS_WIN) && \\\n",
-              "    (V8_OS_LINUX || V8_OS_DARWIN || V8_OS_WIN) && !V8_OS_ANDROID && \\\n"
+          # 3. Disable V8 trap-handler support.
+          trap_path = Path("deps/v8/src/trap-handler/trap-handler.h")
+          trap_source = trap_path.read_text()
+
+          marker_start = "// X64 on Linux, Windows, MacOS, FreeBSD."
+          marker_end = "#define V8_TRAP_HANDLER_SUPPORTED false\n#endif"
+
+          if marker_start not in trap_source or marker_end not in trap_source:
+              raise SystemExit(
+                  "Could not locate V8 trap-handler support block"
+              )
+
+          start_index = trap_source.index(marker_start)
+          end_index = trap_source.index(
+              marker_end, start_index
+          ) + len(marker_end)
+
+          trap_source = (
+              trap_source[:start_index]
+              + "#define V8_TRAP_HANDLER_SUPPORTED false"
+              + trap_source[end_index:]
           )
 
-          # 4. V8 POSIX trap-handler source selection.
-          v8_path = "tools/v8_gypfiles/v8.gyp"
-          v8 = Path(v8_path).read_text()
+          trap_path.write_text(trap_source)
+          print("V8 trap-handler support disabled.")
 
-          # The required conditions occur twice.
-          # Update the second occurrence, matching the upstream Android fix.
-          v8 = replace_text(
-              v8,
-              'OS in "linux mac ios freebsd openharmony"',
-              'OS in "linux mac ios freebsd openharmony android"',
-              v8_path,
-              expected=2,
-              occurrence=2
-          )
-
-          v8 = replace_text(
-              v8,
-              'OS in "linux mac ios openharmony"',
-              'OS in "linux mac ios openharmony android"',
-              v8_path,
-              expected=1
-          )
-
-          v8 = replace_text(
-              v8,
-              'OS in "linux mac win openharmony"',
-              'OS in "linux mac win openharmony android"',
-              v8_path,
-              expected=2,
-              occurrence=2
-          )
-
-          Path(v8_path).write_text(v8)
-
-          print("V8 Android source selection patched.")
           print("All Android cross-build patches applied.")
           PY
 
@@ -273,8 +247,8 @@ jobs:
           test -f out/Makefile
           grep -q "CC_host" android_configure.py
           grep -q "android-cpu-features.c" deps/zlib/zlib.gyp
-          grep -q "handler-inside-posix.cc" tools/v8_gypfiles/v8.gyp
-          grep -q "!V8_OS_ANDROID" deps/v8/src/trap-handler/trap-handler.h
+          grep -q "v8_enable_webassembly=0" android_configure.py
+          grep -q "#define V8_TRAP_HANDLER_SUPPORTED false" deps/v8/src/trap-handler/trap-handler.h
           echo "Android ARM64 configuration verified"
 
       - name: Compile Node.js
@@ -297,7 +271,9 @@ jobs:
           cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
             node-runtime/node-runtime/lib/
 
-          (cd node-runtime && zip -qr ../node-22-android-arm64.zip node-runtime)
+          cd node-runtime
+          zip -qr ../node-22-android-arm64.zip node-runtime
+          cd ..
 
           ls -lh node-22-android-arm64.zip
 
